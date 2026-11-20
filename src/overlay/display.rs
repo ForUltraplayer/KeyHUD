@@ -89,7 +89,7 @@ impl DisplayOverlay {
 
         let hwnd = unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let class_name = w!("KeyStateRsDisplayOverlay");
+            let class_name = w!("KeyHudDisplayOverlay");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(display_wnd_proc),
@@ -111,7 +111,7 @@ impl DisplayOverlay {
             match CreateWindowExW(
                 ex,
                 class_name,
-                w!("KeyState-RS Overlay"),
+                w!("KeyHUD Overlay"),
                 WS_POPUP,
                 cfg.display_x,
                 cfg.display_y,

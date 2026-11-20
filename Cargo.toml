@@ -1,5 +1,5 @@
 [package]
-name = "keystate-rs"
+name = "keyhud"
 version = "0.1.0"
 edition = "2021"
 

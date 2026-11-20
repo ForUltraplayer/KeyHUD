@@ -41,7 +41,7 @@ fn main() {
     };
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("KeyState-RS 설정")
+            .with_title("KeyHUD 설정")
             .with_icon(app_icon)
             .with_inner_size([1020.0, 680.0])
             .with_min_inner_size([780.0, 520.0]),
@@ -50,7 +50,7 @@ fn main() {
 
     let app_state = state.clone();
     let _ = eframe::run_native(
-        "KeyState-RS 설정",
+        "KeyHUD 설정",
         native_options,
         Box::new(move |cc| Ok(Box::new(SettingsApp::new(cc, app_state)))),
     );

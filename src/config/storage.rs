@@ -11,7 +11,7 @@ pub fn exe_dir() -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
-    exe_dir().join("keystate_config.json")
+    exe_dir().join("keyhud_config.json")
 }
 
 pub fn profiles_dir() -> PathBuf {

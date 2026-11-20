@@ -313,7 +313,7 @@ impl SharedState {
                 let dir = storage::records_dir();
                 let _ = fs::create_dir_all(&dir);
                 let ts = Local::now().format("%Y%m%d_%H%M%S");
-                let path = dir.join(format!("KeyStateRecording_{ts}.json"));
+                let path = dir.join(format!("KeyHUD_Recording_{ts}.json"));
                 if let Ok(json) = serde_json::to_string_pretty(&file_data) {
                     if fs::write(&path, json).is_ok() {
                         state_clone.recording.lock().last_saved_path =

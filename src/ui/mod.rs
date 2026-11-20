@@ -110,7 +110,7 @@ fn find_own_settings_hwnd() -> isize {
             let len = GetWindowTextW(hwnd, &mut buf) as usize;
             if len > 0 {
                 let title = String::from_utf16_lossy(&buf[..len]);
-                if title == "KeyState-RS 설정" {
+                if title == "KeyHUD 설정" {
                     ctx.found = hwnd.0 as isize;
                     return BOOL(0);
                 }
@@ -175,7 +175,7 @@ impl eframe::App for SettingsApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("KeyState-RS")
+                        RichText::new("KeyHUD")
                             .size(17.0)
                             .strong()
                             .color(Color32::from_rgb(115, 195, 255)),

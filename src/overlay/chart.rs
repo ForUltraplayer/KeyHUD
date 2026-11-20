@@ -82,7 +82,7 @@ impl ChartOverlay {
 
         let hwnd = unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let class_name = w!("KeyStateRsChartOverlay");
+            let class_name = w!("KeyHudChartOverlay");
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(chart_wnd_proc),
@@ -104,7 +104,7 @@ impl ChartOverlay {
             match CreateWindowExW(
                 ex,
                 class_name,
-                w!("KeyState-RS Chart"),
+                w!("KeyHUD Chart"),
                 WS_POPUP,
                 cfg.chart_x,
                 cfg.chart_y,

@@ -319,9 +319,9 @@ unsafe fn add_tray_icon(hwnd: HWND) -> NOTIFYICONDATAW {
         ..Default::default()
     };
     let tip = if is_running_as_admin() {
-        "KeyState-RS [관리자] (클릭: 설정 열기)"
+        "KeyHUD [관리자] (클릭: 설정 열기)"
     } else {
-        "KeyState-RS (클릭: 설정 열기)"
+        "KeyHUD (클릭: 설정 열기)"
     };
     for (i, ch) in tip.encode_utf16().take(nid.szTip.len() - 1).enumerate() {
         nid.szTip[i] = ch;
@@ -375,7 +375,7 @@ fn run_hook_loop(state: Arc<SharedState>, ready_tx: std::sync::mpsc::SyncSender<
         let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
         TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Release);
 
-        let class_name = w!("KeyStateRsHiddenHost");
+        let class_name = w!("KeyHudHiddenHost");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(host_wnd_proc),
@@ -388,7 +388,7 @@ fn run_hook_loop(state: Arc<SharedState>, ready_tx: std::sync::mpsc::SyncSender<
         let hwnd = CreateWindowExW(
             Default::default(),
             class_name,
-            w!("KeyState-RS Host"),
+            w!("KeyHUD Host"),
             WS_OVERLAPPED,
             0,
             0,
