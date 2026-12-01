@@ -32,9 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowsHookExW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK,
     IDI_APPLICATION, KBDLLHOOKSTRUCT, LLKHF_UP, MF_SEPARATOR, MF_STRING, MSG, MSLLHOOKSTRUCT,
     RI_KEY_BREAK, RI_KEY_E0, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    WH_MOUSE_LL, WM_APP, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -609,6 +609,14 @@ unsafe extern "system" fn host_wnd_proc(
         match msg {
             WM_INPUT => {
                 process_wm_input(lp);
+                return LRESULT(0);
+            }
+            // 로그오프·종료·재시작 시 정상 종료 경로를 거치지 않고 프로세스가 끝나므로 여기서 누적 카운트를 저장
+            // wParam이 FALSE면 종료가 취소된 것이라 저장하지 않음 (WM_QUERYENDSESSION은 DefWindowProcW가 TRUE로 응답)
+            WM_ENDSESSION => {
+                if wp.0 != 0 {
+                    state.save_now();
+                }
                 return LRESULT(0);
             }
             WM_REREGISTER_RAWINPUT | WM_UPDATE_INPUT_MODE => {

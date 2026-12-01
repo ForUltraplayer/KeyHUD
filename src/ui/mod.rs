@@ -154,7 +154,7 @@ impl eframe::App for SettingsApp {
             self.state.reset_capture();
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.state.save_if_dirty();
+            self.state.save_if_dirty(true);
             return;
         }
 

@@ -1,7 +1,12 @@
 use super::AppConfig;
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 시작 시 설정 파일을 읽지 못했으면(파일 없음 제외) 이번 세션 동안 설정 파일 저장을 막아 원본을 보존한다
+static CONFIG_SAVE_DISABLED: AtomicBool = AtomicBool::new(false);
 
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -60,9 +65,13 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
 }
 
 /// [M-4] 임시 파일 작성 후 원자적 교체(rename)로 크래시 시 설정 손상 방지
+/// rename 전에 sync_all로 임시 파일 내용을 디스크에 내려, 전원 차단 시 빈 파일로 교체되는 일을 막는다
 fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, content)?;
+    let mut tmp = fs::File::create(&tmp_path)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.sync_all()?;
+    drop(tmp);
     if fs::rename(&tmp_path, path).is_err() {
         // 일부 환경에서 rename 실패 시 직접 쓰기 폴백
         fs::write(path, content)?;
@@ -72,23 +81,62 @@ fn write_file_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 pub fn load_config() -> AppConfig {
-    let path = config_path();
-    if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
-            sanitize_config(&mut cfg);
-            return cfg;
-        }
+    let (cfg, save_allowed) = load_config_from(&config_path());
+    if !save_allowed {
+        CONFIG_SAVE_DISABLED.store(true, Ordering::Release);
     }
-    let cfg = AppConfig::default();
-    let _ = save_config(&cfg);
     cfg
 }
 
+/// 설정을 읽고, 이후 이 경로에 저장해도 되는지 함께 돌려준다
+/// - 파일 없음: 기본값을 저장하고 저장 허용
+/// - 파싱 실패: 원본을 `<파일명>.corrupt-<시각>`으로 옮긴 뒤 기본값 저장. 옮기지 못하면 저장 금지
+/// - 그 밖의 읽기 오류: 원본을 덮어쓰지 않도록 저장 금지
+fn load_config_from(path: &Path) -> (AppConfig, bool) {
+    match fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<AppConfig>(&bytes) {
+            Ok(mut cfg) => {
+                sanitize_config(&mut cfg);
+                (cfg, true)
+            }
+            Err(_) => {
+                let preserved = preserve_corrupt_config(path);
+                let cfg = AppConfig::default();
+                if preserved {
+                    let _ = save_config_to(path, &cfg);
+                }
+                (cfg, preserved)
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let cfg = AppConfig::default();
+            let _ = save_config_to(path, &cfg);
+            (cfg, true)
+        }
+        Err(_) => (AppConfig::default(), false),
+    }
+}
+
+fn preserve_corrupt_config(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    fs::rename(path, path.with_file_name(format!("{name}.corrupt-{ts}"))).is_ok()
+}
+
 pub fn save_config(cfg: &AppConfig) -> std::io::Result<()> {
-    let path = config_path();
-    let json = serde_json::to_string_pretty(cfg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-    write_file_atomic(&path, &json)
+    if CONFIG_SAVE_DISABLED.load(Ordering::Acquire) {
+        return Err(std::io::Error::other(
+            "config file was unreadable at startup; saving disabled to keep the original",
+        ));
+    }
+    save_config_to(&config_path(), cfg)
+}
+
+fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(cfg).map_err(std::io::Error::other)?;
+    write_file_atomic(path, &json)
 }
 
 pub fn list_profiles() -> Vec<String> {
@@ -152,4 +200,97 @@ pub fn delete_profile(name: &str) -> std::io::Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("keyhud_storage_test_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn corrupt_backups(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("keyhud_config.json.corrupt-"))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn missing_file_writes_default_and_allows_save() {
+        let dir = temp_dir("missing");
+        let path = dir.join("keyhud_config.json");
+        let (_, allowed) = load_config_from(&path);
+        assert!(allowed);
+        assert!(path.exists());
+        assert!(!dir.join("keyhud_config.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_file_is_loaded_and_left_untouched() {
+        let dir = temp_dir("valid");
+        let path = dir.join("keyhud_config.json");
+        let cfg = AppConfig {
+            fps: 77,
+            ..Default::default()
+        };
+        save_config_to(&path, &cfg).unwrap();
+        let before = fs::read(&path).unwrap();
+        let (loaded, allowed) = load_config_from(&path);
+        assert!(allowed);
+        assert_eq!(loaded.fps, 77);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_file_is_preserved_before_default_is_written() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("keyhud_config.json");
+        let garbage = b"{ \"fps\": 60, broken";
+        fs::write(&path, garbage).unwrap();
+        let (_, allowed) = load_config_from(&path);
+        assert!(allowed);
+        let backups = corrupt_backups(&dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read(&backups[0]).unwrap(), garbage);
+        assert!(serde_json::from_slice::<AppConfig>(&fs::read(&path).unwrap()).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_utf8_is_treated_as_corrupt() {
+        let dir = temp_dir("utf8");
+        let path = dir.join("keyhud_config.json");
+        fs::write(&path, [0xFFu8, 0xFE, 0x00, 0x7B]).unwrap();
+        let (_, allowed) = load_config_from(&path);
+        assert!(allowed);
+        assert_eq!(corrupt_backups(&dir).len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_error_other_than_not_found_disallows_save() {
+        let dir = temp_dir("readerr");
+        let path = dir.join("keyhud_config.json");
+        // 같은 이름의 디렉터리를 두면 파일 없음이 아닌 읽기 오류가 난다
+        fs::create_dir_all(path.join("keep")).unwrap();
+        let (_, allowed) = load_config_from(&path);
+        assert!(!allowed);
+        assert!(path.join("keep").is_dir());
+        assert!(corrupt_backups(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1,5 +1,6 @@
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy)]
@@ -31,12 +32,15 @@ impl Default for KeyRuntime {
 
 pub struct KeyStateManager {
     inner: RwLock<HashMap<u32, KeyRuntime>>,
+    /// 마지막 저장 이후 누적 카운트가 바뀌었는지(키 누름, 카운트 초기화)
+    totals_dirty: AtomicBool,
 }
 
 impl KeyStateManager {
     pub fn new() -> Self {
         Self {
             inner: RwLock::new(HashMap::new()),
+            totals_dirty: AtomicBool::new(false),
         }
     }
 
@@ -61,6 +65,16 @@ impl KeyStateManager {
             kr.press_times.clear();
             kr.press_durations.clear();
         }
+        self.totals_dirty.store(true, Ordering::Release);
+    }
+
+    pub fn totals_dirty(&self) -> bool {
+        self.totals_dirty.load(Ordering::Acquire)
+    }
+
+    /// 저장 직전에 호출한다. 이후 들어온 키 누름은 다시 dirty로 표시되어 다음 저장에 포함된다
+    pub fn take_totals_dirty(&self) -> bool {
+        self.totals_dirty.swap(false, Ordering::AcqRel)
     }
 
     pub fn on_key_event(&self, vk: u32, pressed: bool) -> bool {
@@ -79,6 +93,7 @@ impl KeyStateManager {
         kr.is_down = pressed;
         if pressed {
             kr.total += 1;
+            self.totals_dirty.store(true, Ordering::Release);
             kr.press_times.push_back(now);
             kr.press_start = Some(now);
             prune_old_presses(&mut kr.press_times, now);
@@ -187,5 +202,31 @@ fn prune_old_presses(dq: &mut VecDeque<Instant>, now: Instant) {
         } else {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn totals_dirty_tracks_presses_and_reset() {
+        let keys = KeyStateManager::new();
+        keys.set_total(0x41, 5);
+        assert!(
+            !keys.totals_dirty(),
+            "restoring saved totals is not a change"
+        );
+
+        keys.on_key_event(0x41, true);
+        assert!(keys.take_totals_dirty());
+        assert!(!keys.totals_dirty());
+
+        keys.on_key_event(0x41, false);
+        assert!(!keys.totals_dirty(), "release does not change totals");
+
+        keys.reset_totals();
+        assert!(keys.take_totals_dirty());
+        assert_eq!(keys.get_total(0x41), 0);
     }
 }

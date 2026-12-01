@@ -126,6 +126,9 @@ pub struct SharedState {
     pub should_exit: AtomicBool,
     pub running: AtomicBool,
     pub last_overlay_fps: AtomicU64,
+
+    /// 오버레이·UI·입력 스레드가 같은 임시 파일로 동시에 저장하지 않도록 스냅샷과 쓰기를 직렬화
+    save_lock: Mutex<()>,
 }
 
 impl SharedState {
@@ -163,6 +166,7 @@ impl SharedState {
             should_exit: AtomicBool::new(false),
             running: AtomicBool::new(true),
             last_overlay_fps: AtomicU64::new(0),
+            save_lock: Mutex::new(()),
         });
         state.sync_input_atomics();
         state
@@ -262,13 +266,17 @@ impl SharedState {
     }
 
     /// [M-4] 누적 카운트까지 동기화하여 설정 파일 원자적 저장
-    pub fn save_if_dirty(&self) {
-        if self.config_dirty.swap(false, Ordering::AcqRel) {
+    /// 설정 변경은 매번, 누적 카운트 변경은 `include_counts`가 참일 때만 저장 (게임 중 잦은 디스크 쓰기 방지)
+    pub fn save_if_dirty(&self, include_counts: bool) {
+        let cfg_dirty = self.config_dirty.swap(false, Ordering::AcqRel);
+        if cfg_dirty || (include_counts && self.keys.totals_dirty()) {
             self.save_now();
         }
     }
 
     pub fn save_now(&self) {
+        let _guard = self.save_lock.lock();
+        self.keys.take_totals_dirty();
         let mut cfg = self.config.read().clone();
         for k in &mut cfg.keys {
             k.total_presses = self.keys.get_total(k.vk);
