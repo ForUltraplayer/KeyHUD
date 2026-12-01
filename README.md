@@ -1,3 +1,5 @@
+한국어 | [English](README.en.md)
+
 <p align="center">
   <img src="assets/icon.png" width="110" height="110" alt="KeyHUD Icon" />
 </p>
