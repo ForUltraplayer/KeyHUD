@@ -14,12 +14,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{GetCurrentProcessId, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetWindowPlacement, GetWindowTextW, GetWindowThreadProcessId,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, SetWindowPlacement, TranslateMessage, MSG,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    DestroyIcon, DispatchMessageW, EnumWindows, GetWindowPlacement, GetWindowTextW,
+    GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, SendMessageW,
+    SetWindowPlacement, TranslateMessage, HICON, ICON_BIG, ICON_SMALL, MSG, MWMO_INPUTAVAILABLE,
+    PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_GETICON, WM_SETICON,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,18 +81,27 @@ impl SettingsApp {
             self.last_widget_data = ctx.data(|d| d.clone());
         }
         let hwnd = self.state.settings_hwnd.swap(0, Ordering::AcqRel);
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         let mut placement = WINDOWPLACEMENT {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
-        if unsafe { GetWindowPlacement(HWND(hwnd as *mut core::ffi::c_void), &mut placement) }
-            .is_ok()
-        {
+        if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
             // 첫 프레임을 그린 뒤 eframe이 창을 표시하므로, 최대화가 아니면 위치·크기만 복원
             if placement.showCmd != SW_SHOWMAXIMIZED.0 as u32 {
                 placement.showCmd = SW_HIDE.0 as u32;
             }
             self.last_placement = Some(placement);
+        }
+        // eframe은 창에 지정한 큰·작은 아이콘을 해제하지 않아 창을 다시 열 때마다 쌓이므로 직접 해제한다.
+        // 큰 아이콘이 없으면 작은 아이콘은 winit이 만든 것이고 winit이 해제한다
+        unsafe {
+            if SendMessageW(hwnd, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0)).0 != 0 {
+                for kind in [ICON_BIG, ICON_SMALL] {
+                    let icon = SendMessageW(hwnd, WM_SETICON, WPARAM(kind as usize), LPARAM(0));
+                    let _ = DestroyIcon(HICON(icon.0 as *mut core::ffi::c_void));
+                }
+            }
         }
     }
 
@@ -457,12 +467,50 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use windows::core::w;
-    use windows::Win32::Foundation::WPARAM;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, SendMessageTimeoutW, SMTO_NORMAL, WINDOW_EX_STYLE, WM_NULL, WS_OVERLAPPED,
+        CreateIcon, CreateWindowExW, DestroyWindow, SendMessageTimeoutW, SMTO_NORMAL,
+        WINDOW_EX_STYLE, WM_NULL, WS_OVERLAPPED,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn create_hidden_window() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+
+    /// eframe과 winit처럼 새 아이콘을 만들어 창에 지정한다
+    fn set_new_icon(hwnd: HWND, kind: u32) -> HICON {
+        unsafe {
+            let icon = CreateIcon(None, 32, 32, 1, 32, [0; 128].as_ptr(), [0; 4096].as_ptr());
+            let icon = icon.unwrap();
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(kind as usize),
+                LPARAM(icon.0 as isize),
+            );
+            icon
+        }
+    }
 
     /// 별도 스레드에서 대기를 시작하고, 그 스레드의 표시하지 않는 창 핸들과 대기 결과 수신기를 돌려준다
     fn start_waiting(state: &Arc<SharedState>) -> (HWND, mpsc::Receiver<bool>) {
@@ -470,24 +518,7 @@ mod tests {
         let (result_tx, result_rx) = mpsc::channel();
         let state = state.clone();
         std::thread::spawn(move || {
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    None,
-                    WS_OVERLAPPED,
-                    0,
-                    0,
-                    0,
-                    0,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .unwrap();
-            hwnd_tx.send(hwnd.0 as isize).unwrap();
+            hwnd_tx.send(create_hidden_window().0 as isize).unwrap();
             let _ = result_tx.send(wait_for_settings_request(&state));
         });
         let hwnd = hwnd_rx.recv_timeout(TIMEOUT).unwrap();
@@ -535,5 +566,48 @@ mod tests {
         assert_ne!(answered.0, 0);
         state.request_exit();
         assert_eq!(result.recv_timeout(TIMEOUT), Ok(false));
+    }
+
+    #[test]
+    fn closing_window_releases_icons_set_by_eframe() {
+        const REOPENS: u32 = 100;
+        let state = SharedState::new(AppConfig::default());
+        let mut app = SettingsApp::new(state.clone());
+        let count = |kind| unsafe { GetGuiResources(GetCurrentProcess(), kind) };
+        let (gdi, user) = (count(GR_GDIOBJECTS), count(GR_USEROBJECTS));
+        for _ in 0..REOPENS {
+            let hwnd = create_hidden_window();
+            set_new_icon(hwnd, ICON_BIG);
+            set_new_icon(hwnd, ICON_SMALL);
+            state
+                .settings_hwnd
+                .store(hwnd.0 as isize, Ordering::Release);
+            app.on_window_closing();
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        }
+        let gdi = count(GR_GDIOBJECTS).saturating_sub(gdi);
+        let user = count(GR_USEROBJECTS).saturating_sub(user);
+        // 함께 실행되는 다른 테스트의 창과 GDI 객체만큼 여유를 둔다
+        assert!(
+            gdi < REOPENS / 2 && user < REOPENS / 2,
+            "{REOPENS} reopens leaked {gdi} GDI and {user} USER objects"
+        );
+    }
+
+    #[test]
+    fn closing_window_keeps_icon_owned_by_winit() {
+        let state = SharedState::new(AppConfig::default());
+        let mut app = SettingsApp::new(state.clone());
+        // 창이 활성화되기 전에는 winit이 지정한 작은 아이콘만 있고, 해제도 winit이 한다
+        let hwnd = create_hidden_window();
+        let icon = set_new_icon(hwnd, ICON_SMALL);
+        state
+            .settings_hwnd
+            .store(hwnd.0 as isize, Ordering::Release);
+        app.on_window_closing();
+        unsafe {
+            DestroyIcon(icon).unwrap();
+            DestroyWindow(hwnd).unwrap();
+        }
     }
 }
