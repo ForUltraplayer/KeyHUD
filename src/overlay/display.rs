@@ -4,12 +4,12 @@ use crate::input::state::KeyStateManager;
 use crate::overlay::anim::AnimTracker;
 use crate::overlay::d2d::{D2dShared, D2dSurface};
 use crate::state::SharedState;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
@@ -19,42 +19,46 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_REGULAR,
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
 };
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-    GetWindowLongW, LoadCursorW, PostMessageW, RegisterClassExW, SetWindowLongPtrW,
-    SetWindowLongW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWL_EXSTYLE, GWLP_USERDATA,
-    HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, SWP_FRAMECHANGED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CREATESTRUCTW, GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_CAPTURECHANGED,
-    WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_CREATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+/// 마우스를 받는 둥근 사각형 (DIP, 창 왼쪽 위 기준)
+#[derive(PartialEq)]
 struct HitRect {
     x: f32,
     y: f32,
     w: f32,
     h: f32,
+    r: f32,
 }
 
-/// [C-3] wnd_proc 재진입 시 &mut aliasing UB를 원천 차단하기 위해 내부 가변성(Cell/RefCell) 사용
+/// [C-3] wnd_proc 재진입 시 &mut aliasing UB를 원천 차단하기 위해 내부 가변성(Cell) 사용
 struct DisplayWindowContext {
     state: Arc<SharedState>,
     dragging: Cell<bool>,
     drag_offset_x: Cell<i32>,
     drag_offset_y: Cell<i32>,
-    win_x: Cell<i32>,
-    win_y: Cell<i32>,
-    dpi_scale: Cell<f32>,
-    hit_rects: RefCell<Vec<HitRect>>,
-    allow_whole_drag: Cell<bool>,
 }
 
 pub struct DisplayOverlay {
+    /// 그림만 표시하고 마우스는 모두 뒤 창으로 통과시키는 창
     hwnd: HWND,
+    /// 아무것도 그리지 않고, 창 영역(region)을 키 모양으로 잘라 키 위의 마우스만 받는 창.
+    /// HTTRANSPARENT는 같은 스레드의 창에만 클릭을 넘기므로 다른 프로그램에는 이 방식이 필요하다
+    input_hwnd: HWND,
     surface: Option<D2dSurface>,
     ctx_ptr: *mut DisplayWindowContext,
     anim: AnimTracker,
@@ -63,7 +67,9 @@ pub struct DisplayOverlay {
     cached_font_name: String,
     cached_font_size: f32,
     last_topmost_check: Instant,
-    last_click_through: bool,
+    last_input_visible: bool,
+    last_hit_rects: Vec<HitRect>,
+    last_hit_scale: f32,
     last_always_on_top: bool,
     last_visible: bool,
     last_rect: (i32, i32, u32, u32),
@@ -79,15 +85,10 @@ impl DisplayOverlay {
             dragging: Cell::new(false),
             drag_offset_x: Cell::new(0),
             drag_offset_y: Cell::new(0),
-            win_x: Cell::new(cfg.display_x),
-            win_y: Cell::new(cfg.display_y),
-            dpi_scale: Cell::new(1.0),
-            hit_rects: RefCell::new(Vec::new()),
-            allow_whole_drag: Cell::new(false),
         });
         let ctx_ptr = Box::into_raw(ctx_box);
 
-        let hwnd = unsafe {
+        let created = unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             let class_name = w!("KeyHudDisplayOverlay");
             let wc = WNDCLASSEXW {
@@ -100,34 +101,49 @@ impl DisplayOverlay {
             };
             RegisterClassExW(&wc);
 
-            let mut ex = WS_EX_NOREDIRECTIONBITMAP
+            let ex = WS_EX_NOREDIRECTIONBITMAP
                 | WS_EX_TOPMOST
                 | WS_EX_TOOLWINDOW
                 | WS_EX_NOACTIVATE;
-            if cfg.click_through {
-                ex |= WS_EX_TRANSPARENT;
-            }
+            let create = |ex, title, owner: HWND| {
+                CreateWindowExW(
+                    ex,
+                    class_name,
+                    title,
+                    WS_POPUP,
+                    cfg.display_x,
+                    cfg.display_y,
+                    init_w as i32,
+                    init_h as i32,
+                    owner,
+                    None,
+                    hinst,
+                    Some(ctx_ptr as *const core::ffi::c_void),
+                )
+            };
 
-            match CreateWindowExW(
-                ex,
-                class_name,
+            // WS_EX_TRANSPARENT는 WS_EX_LAYERED와 함께 써야 다른 프로그램으로 클릭이 통과한다
+            create(
+                ex | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                 w!("KeyHUD Overlay"),
-                WS_POPUP,
-                cfg.display_x,
-                cfg.display_y,
-                init_w as i32,
-                init_h as i32,
-                None,
-                None,
-                hinst,
-                Some(ctx_ptr as *const core::ffi::c_void),
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    // [C-3] 생성 실패 시 ctx_ptr 누수 방지
-                    drop(Box::from_raw(ctx_ptr));
-                    return Err(e);
-                }
+                HWND::default(),
+            )
+            .and_then(|hwnd| {
+                // 소유 창으로 만들어 항상 그림 창 바로 위에 있고 topmost 여부도 따라가게 한다
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
+                    .and_then(|_| create(ex, w!("KeyHUD Overlay Input"), hwnd))
+                    .map(|input_hwnd| (hwnd, input_hwnd))
+                    .inspect_err(|_| {
+                        let _ = DestroyWindow(hwnd);
+                    })
+            })
+        };
+        let (hwnd, input_hwnd) = match created {
+            Ok(windows) => windows,
+            Err(e) => {
+                // [C-3] 생성 실패 시 ctx_ptr 누수 방지
+                unsafe { drop(Box::from_raw(ctx_ptr)) };
+                return Err(e);
             }
         };
 
@@ -139,7 +155,7 @@ impl DisplayOverlay {
         let surface = match D2dSurface::new(shared, hwnd, phys_w, phys_h, dpi) {
             Ok(s) => s,
             Err(e) => {
-                // [C-3] 서피스 생성 실패 시 HWND 및 ctx_ptr 정리
+                // [C-3] 서피스 생성 실패 시 HWND 및 ctx_ptr 정리 (입력 창은 소유자와 함께 파괴됨)
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                     drop(Box::from_raw(ctx_ptr));
@@ -149,12 +165,12 @@ impl DisplayOverlay {
         };
 
         unsafe {
-            (*ctx_ptr).dpi_scale.set(scale);
             let _ = ShowWindow(hwnd, if cfg.show_display { SW_SHOWNA } else { SW_HIDE });
         }
 
         Ok(Self {
             hwnd,
+            input_hwnd,
             surface: Some(surface),
             ctx_ptr,
             anim: AnimTracker::new(),
@@ -163,7 +179,9 @@ impl DisplayOverlay {
             cached_font_name: String::new(),
             cached_font_size: 0.0,
             last_topmost_check: Instant::now(),
-            last_click_through: cfg.click_through,
+            last_input_visible: false,
+            last_hit_rects: Vec::new(),
+            last_hit_scale: 0.0,
             last_always_on_top: cfg.always_on_top,
             last_visible: cfg.show_display,
             last_rect: (cfg.display_x, cfg.display_y, phys_w, phys_h),
@@ -241,29 +259,8 @@ impl DisplayOverlay {
             }
         }
         if !cfg.show_display {
+            self.show_input_window(false);
             return Ok(false);
-        }
-
-        if cfg.click_through != self.last_click_through {
-            self.last_click_through = cfg.click_through;
-            unsafe {
-                let mut ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
-                if cfg.click_through {
-                    ex |= WS_EX_TRANSPARENT.0 as i32;
-                } else {
-                    ex &= !(WS_EX_TRANSPARENT.0 as i32);
-                }
-                SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex);
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
-                );
-            }
         }
 
         if cfg.always_on_top != self.last_always_on_top
@@ -305,19 +302,17 @@ impl DisplayOverlay {
 
         if cfg_changed || self.last_rect != (win_x, win_y, phys_w, phys_h) {
             unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    win_x,
-                    win_y,
-                    phys_w as i32,
-                    phys_h as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-                let ctx = &*self.ctx_ptr;
-                ctx.win_x.set(win_x);
-                ctx.win_y.set(win_y);
-                ctx.dpi_scale.set(scale);
+                for hwnd in [self.hwnd, self.input_hwnd] {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        win_x,
+                        win_y,
+                        phys_w as i32,
+                        phys_h as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
             if let Some(surf) = self.surface.as_mut() {
                 surf.resize(shared, phys_w, phys_h, dpi)?;
@@ -334,7 +329,6 @@ impl DisplayOverlay {
         let key_y_offset = pad + track_h + track_gap;
 
         let mut key_rects: Vec<(&KeyConfig, f32, f32, f32, f32)> = Vec::with_capacity(cfg.keys.len());
-        let mut hit_rects: Vec<HitRect> = Vec::with_capacity(cfg.keys.len() + 3);
 
         match cfg.layout_mode {
             LayoutMode::AutoRow => {
@@ -342,12 +336,6 @@ impl DisplayOverlay {
                 let cy = key_y_offset + cfg.key_spacing;
                 for k in &cfg.keys {
                     key_rects.push((k, cx, cy, k.width, k.height));
-                    hit_rects.push(HitRect {
-                        x: cx,
-                        y: cy,
-                        w: k.width,
-                        h: k.height,
-                    });
                     cx += k.width + cfg.key_spacing;
                 }
             }
@@ -356,12 +344,6 @@ impl DisplayOverlay {
                     let rx = pad + k.x;
                     let ry = key_y_offset + k.y;
                     key_rects.push((k, rx, ry, k.width, k.height));
-                    hit_rects.push(HitRect {
-                        x: rx,
-                        y: ry,
-                        w: k.width,
-                        h: k.height,
-                    });
                 }
             }
         }
@@ -415,12 +397,6 @@ impl DisplayOverlay {
                 }
                 LayoutMode::FreeCanvas => (pad + cfg.total_box.x, key_y_offset + cfg.total_box.y),
             };
-            hit_rects.push(HitRect {
-                x: bx,
-                y: by,
-                w: cfg.total_box.width,
-                h: cfg.total_box.height,
-            });
             stat_boxes.push((
                 "합계",
                 sum_total.to_string(),
@@ -442,12 +418,6 @@ impl DisplayOverlay {
                 }
                 LayoutMode::FreeCanvas => (pad + cfg.kps_box.x, key_y_offset + cfg.kps_box.y),
             };
-            hit_rects.push(HitRect {
-                x: bx,
-                y: by,
-                w: cfg.kps_box.width,
-                h: cfg.kps_box.height,
-            });
             stat_boxes.push((
                 "KPS/s",
                 sum_kps.to_string(),
@@ -466,12 +436,6 @@ impl DisplayOverlay {
                 LayoutMode::FreeCanvas => (pad + cfg.bpm_box.x, key_y_offset + cfg.bpm_box.y),
             };
             let bpm = (bpm_kps * 240.0 / cfg.bpm_note_div.max(1) as f64).round() as u32;
-            hit_rects.push(HitRect {
-                x: bx,
-                y: by,
-                w: cfg.bpm_box.width,
-                h: cfg.bpm_box.height,
-            });
             stat_boxes.push((
                 match cfg.bpm_note_div {
                     8 => "BPM | 8",
@@ -489,12 +453,37 @@ impl DisplayOverlay {
             ));
         }
 
-        unsafe {
-            let ctx = &*self.ctx_ptr;
-            *ctx.hit_rects.borrow_mut() = hit_rects;
-            ctx.allow_whole_drag
-                .set(cfg.layout_mode == LayoutMode::FreeCanvas && cfg.show_canvas_boundary);
+        // 테두리는 키 가장자리 중심에 그려져 절반이 바깥으로 나간다
+        let border = if cfg.key_border_w > 0.1 { cfg.key_border_w * 0.5 } else { 0.0 };
+        let mut hit_rects: Vec<HitRect> = key_rects
+            .iter()
+            .map(|&(_, x, y, w, h)| (x, y, w, h, border))
+            .chain(stat_boxes.iter().map(|b| (b.2, b.3, b.4, b.5, 0.0)))
+            .map(|(x, y, w, h, b)| HitRect {
+                x: x - b,
+                y: y - b,
+                w: w + b * 2.0,
+                h: h + b * 2.0,
+                r: cfg.key_radius.min(w * 0.5).min(h * 0.5).max(0.0) + b,
+            })
+            .collect();
+        // 경계선을 켜면 캔버스 배경이 화면에 보이므로 배경을 끌어도 오버레이가 옮겨진다
+        if cfg.layout_mode == LayoutMode::FreeCanvas && cfg.show_canvas_boundary {
+            hit_rects.push(HitRect {
+                x: pad,
+                y: key_y_offset,
+                w: cfg.canvas_w,
+                h: cfg.canvas_h,
+                r: 0.0,
+            });
         }
+        // 영역은 모양이나 배율이 바뀔 때만 다시 만든다
+        if hit_rects != self.last_hit_rects || scale != self.last_hit_scale {
+            self.set_input_region(&hit_rects, scale);
+            self.last_hit_rects = hit_rects;
+            self.last_hit_scale = scale;
+        }
+        self.show_input_window(!cfg.click_through);
 
         // === GPU Direct2D 렌더링 ([H-5] 공용 브러시 1개 재사용) ===
         let Some(surf) = self.surface.as_ref() else {
@@ -633,6 +622,40 @@ impl DisplayOverlay {
         }
 
         Ok(any_animating)
+    }
+
+    fn show_input_window(&mut self, visible: bool) {
+        if visible != self.last_input_visible {
+            self.last_input_visible = visible;
+            unsafe {
+                let _ = ShowWindow(self.input_hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+    }
+
+    /// 입력 창에서 마우스를 받을 영역을 지정한다. 영역 밖의 마우스는 뒤 창이 받는다
+    fn set_input_region(&self, rects: &[HitRect], scale: f32) {
+        let px = |v: f32| (v * scale).round() as i32;
+        unsafe {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            for r in rects {
+                // CreateRoundRectRgn은 오른쪽과 아래쪽 한 줄을 빼고 만들므로 1을 더한다
+                let part = CreateRoundRectRgn(
+                    px(r.x),
+                    px(r.y),
+                    px(r.x + r.w) + 1,
+                    px(r.y + r.h) + 1,
+                    px(r.r * 2.0),
+                    px(r.r * 2.0),
+                );
+                CombineRgn(region, region, part, RGN_OR);
+                let _ = DeleteObject(part);
+            }
+            // 성공하면 영역의 소유권이 시스템으로 넘어간다
+            if SetWindowRgn(self.input_hwnd, region, false) == 0 {
+                let _ = DeleteObject(region);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -971,6 +994,7 @@ impl Drop for DisplayOverlay {
         self.surface = None;
         unsafe {
             if !self.hwnd.is_invalid() {
+                // 소유 창인 input_hwnd도 함께 파괴된다
                 let _ = DestroyWindow(self.hwnd);
             }
             if !self.ctx_ptr.is_null() {
@@ -1006,23 +1030,6 @@ unsafe extern "system" fn display_wnd_proc(
     let ctx = &*ctx_ptr;
 
     match msg {
-        WM_NCHITTEST => {
-            if ctx.allow_whole_drag.get() {
-                return LRESULT(HTCLIENT as isize);
-            }
-            let screen_x = (lp.0 & 0xFFFF) as i16 as i32;
-            let screen_y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-            let scale = ctx.dpi_scale.get().max(0.5);
-            let lx = (screen_x - ctx.win_x.get()) as f32 / scale;
-            let ly = (screen_y - ctx.win_y.get()) as f32 / scale;
-            let rects = ctx.hit_rects.borrow();
-            for r in rects.iter() {
-                if lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h {
-                    return LRESULT(HTCLIENT as isize);
-                }
-            }
-            return LRESULT(HTTRANSPARENT as isize);
-        }
         WM_RBUTTONUP => {
             let host = ctx.state.hook_thread_hwnd.load(Ordering::Acquire);
             if host != 0 {
@@ -1073,5 +1080,313 @@ unsafe extern "system" fn display_wnd_proc(
             return LRESULT(0);
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::presets::{apply_layout_preset, LayoutPresetKind};
+    use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{BOOL, GENERIC_ALL, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    use windows::Win32::System::StationsAndDesktops::{
+        CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS, HDESK,
+    };
+    use windows::Win32::UI::HiDpi::{
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, SendMessageW, WindowFromPoint, MSG, PM_REMOVE, WS_VISIBLE,
+    };
+
+    fn pump() {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// 화면에 보이지 않는 데스크톱에 오버레이와, 다른 스레드가 소유한 뒤 창을 함께 띄운다
+    struct Harness {
+        state: Arc<SharedState>,
+        overlay: DisplayOverlay,
+        shared: D2dShared,
+        ask: Sender<POINT>,
+        answer: Receiver<HWNDValue>,
+        behind: HWNDValue,
+    }
+
+    type HWNDValue = isize;
+
+    impl Harness {
+        fn render(&mut self, change: impl FnOnce(&mut AppConfig)) {
+            change(&mut self.state.config.write());
+            let cfg = self.state.config.read().clone();
+            // 모니터를 옮긴 프레임에서는 다음 프레임에 새 배율이 적용된다
+            for _ in 0..2 {
+                self.overlay
+                    .update_and_render(&self.shared, &cfg, &self.state.keys, true, Instant::now())
+                    .unwrap();
+            }
+            pump();
+        }
+
+        /// 오버레이 안의 DIP 좌표에 있는 창. 뒤 창의 스레드에서 조회해 다른 프로그램의 클릭과 조건을 맞춘다
+        fn window_at(&self, x: f32, y: f32) -> HWNDValue {
+            let (wx, wy, _, _) = self.overlay.last_window_rect();
+            let scale = unsafe { GetDpiForWindow(self.overlay.hwnd) } as f32 / 96.0;
+            self.ask
+                .send(POINT {
+                    x: wx + (x * scale).round() as i32,
+                    y: wy + (y * scale).round() as i32,
+                })
+                .unwrap();
+            loop {
+                pump();
+                if let Ok(hwnd) = self.answer.recv_timeout(Duration::from_millis(5)) {
+                    return hwnd;
+                }
+            }
+        }
+
+        #[track_caller]
+        fn assert_passes(&self, what: &str, x: f32, y: f32) {
+            assert_eq!(self.window_at(x, y), self.behind, "{what} blocks clicks");
+        }
+
+        #[track_caller]
+        fn assert_catches(&self, what: &str, x: f32, y: f32) {
+            assert_eq!(
+                self.window_at(x, y),
+                self.overlay.input_hwnd.0 as isize,
+                "{what} lets clicks through"
+            );
+        }
+    }
+
+    fn on_hidden_desktop(test: impl FnOnce(&mut Harness) + Send + 'static) {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "KeyHudTest-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let enter = move || unsafe {
+            let desktop: HDESK = CreateDesktopW(
+                &HSTRING::from(name.as_str()),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL.0,
+                None,
+            )
+            .unwrap();
+            SetThreadDesktop(desktop).unwrap();
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        };
+
+        let (ask, points) = channel::<POINT>();
+        let (answers, answer) = channel::<HWNDValue>();
+        let enter_behind = enter.clone();
+        std::thread::spawn(move || unsafe {
+            enter_behind();
+            // STATIC은 HTTRANSPARENT를 돌려줘 조회되지 않으므로 BUTTON을 쓴다
+            // 모든 모니터를 덮는 크기라 화면 버퍼가 있으면 창 하나가 1.6GB를 쓴다
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                w!("BUTTON"),
+                None,
+                WS_POPUP | WS_VISIBLE,
+                -10000,
+                -10000,
+                20000,
+                20000,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            answers.send(hwnd.0 as isize).unwrap();
+            loop {
+                pump();
+                match points.recv_timeout(Duration::from_millis(5)) {
+                    Ok(pt) => answers.send(WindowFromPoint(pt).0 as isize).unwrap(),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        let behind = answer.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        std::thread::spawn(move || {
+            enter();
+            // 키 5개(WASD, Space). W는 (84, 8), A는 (12, 80)부터 64x64, 둥근 모서리 12
+            let mut cfg = AppConfig::default();
+            apply_layout_preset(&mut cfg, LayoutPresetKind::WasdSpace);
+            let state = SharedState::new(cfg);
+            let shared = D2dShared::new().unwrap();
+            let overlay = DisplayOverlay::new(&shared, state.clone()).unwrap();
+            let mut harness = Harness {
+                state,
+                overlay,
+                shared,
+                ask,
+                answer,
+                behind,
+            };
+            harness.render(|_| {});
+            test(&mut harness);
+        })
+        .join()
+        .unwrap();
+    }
+
+    const PAD: f32 = 12.0;
+
+    #[test]
+    fn empty_areas_pass_clicks_to_the_window_behind() {
+        on_hidden_desktop(|h| {
+            h.assert_catches("key W", PAD + 116.0, PAD + 40.0);
+            h.assert_catches("key W edge", PAD + 86.0, PAD + 40.0);
+            h.assert_passes("window padding", 3.0, 3.0);
+            h.assert_passes("area left of W", PAD + 40.0, PAD + 40.0);
+            h.assert_passes("gap between A and S", PAD + 80.0, PAD + 112.0);
+            h.assert_passes("rounded corner of W", PAD + 84.5, PAD + 8.5);
+        });
+    }
+
+    #[test]
+    fn hit_area_follows_added_moved_and_resized_keys() {
+        on_hidden_desktop(|h| {
+            h.render(|cfg| {
+                let w = cfg.keys.iter_mut().find(|k| k.label == "W").unwrap();
+                (w.x, w.y, w.width) = (8.0, 8.0, 40.0);
+                let mut added = w.clone();
+                (added.id, added.vk, added.x) = (cfg.next_key_id, 0x51, 160.0);
+                cfg.keys.push(added);
+            });
+            h.assert_catches("moved W", PAD + 28.0, PAD + 40.0);
+            h.assert_catches("added key", PAD + 180.0, PAD + 40.0);
+            h.assert_passes("old right half of W", PAD + 116.0, PAD + 40.0);
+            h.render(|cfg| cfg.keys.clear());
+            h.assert_passes("overlay without keys", PAD + 28.0, PAD + 40.0);
+        });
+    }
+
+    #[test]
+    fn history_track_passes_clicks_and_keys_below_it_do_not() {
+        on_hidden_desktop(|h| {
+            h.render(|cfg| {
+                cfg.show_history = true;
+                cfg.display_y = 600;
+            });
+            let track = {
+                let cfg = h.state.config.read();
+                cfg.history_track_h + cfg.history_track_gap
+            };
+            h.assert_passes("history track above W", PAD + 116.0, PAD + track * 0.5);
+            h.assert_catches("key W", PAD + 116.0, PAD + track + 40.0);
+        });
+    }
+
+    #[test]
+    fn click_through_setting_and_canvas_boundary() {
+        on_hidden_desktop(|h| {
+            h.render(|cfg| cfg.click_through = true);
+            h.assert_passes("key W with click-through on", PAD + 116.0, PAD + 40.0);
+            h.render(|cfg| cfg.click_through = false);
+            h.assert_catches("key W with click-through off", PAD + 116.0, PAD + 40.0);
+
+            // 경계선을 켜면 캔버스 배경이 화면에 보이고, 배경을 끌어 옮길 수 있다
+            h.render(|cfg| cfg.show_canvas_boundary = true);
+            h.assert_catches("visible canvas", PAD + 40.0, PAD + 40.0);
+            h.assert_passes("padding outside the canvas", 3.0, 3.0);
+
+            h.render(|cfg| cfg.show_display = false);
+            h.assert_passes("hidden overlay", PAD + 116.0, PAD + 40.0);
+            h.render(|cfg| cfg.show_display = true);
+            h.assert_catches("overlay shown again", PAD + 116.0, PAD + 40.0);
+        });
+    }
+
+    #[test]
+    fn hit_area_matches_keys_on_every_monitor() {
+        unsafe extern "system" fn collect(_: HMONITOR, _: HDC, rc: *mut RECT, lp: LPARAM) -> BOOL {
+            (*(lp.0 as *mut Vec<RECT>)).push(*rc);
+            BOOL(1)
+        }
+        on_hidden_desktop(|h| {
+            let mut monitors: Vec<RECT> = Vec::new();
+            unsafe {
+                let lp = LPARAM(&mut monitors as *mut Vec<RECT> as isize);
+                assert!(EnumDisplayMonitors(None, None, Some(collect), lp).as_bool());
+            }
+            for rc in monitors {
+                h.render(|cfg| (cfg.display_x, cfg.display_y) = (rc.left + 50, rc.top.max(0) + 50));
+                println!("monitor {rc:?} dpi {}", unsafe {
+                    GetDpiForWindow(h.overlay.hwnd)
+                });
+                h.assert_catches("key W", PAD + 145.0, PAD + 40.0);
+                h.assert_passes("right of W", PAD + 152.0, PAD + 40.0);
+                h.assert_passes("gap between A and S", PAD + 80.0, PAD + 112.0);
+                h.assert_catches("bottom of Space", PAD + 116.0, PAD + 200.0);
+            }
+        });
+    }
+
+    #[test]
+    fn dragging_keeps_mouse_capture_while_the_overlay_moves() {
+        on_hidden_desktop(|h| {
+            let grabbed = HWND(h.window_at(PAD + 116.0, PAD + 40.0) as *mut _);
+            unsafe {
+                SendMessageW(grabbed, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
+                assert!(h.overlay.is_dragging());
+                h.render(|cfg| cfg.display_x += 40);
+                assert!(h.overlay.is_dragging());
+                assert_eq!(GetCapture(), grabbed);
+                h.assert_passes("gap between A and S", PAD + 80.0, PAD + 112.0);
+                SendMessageW(grabbed, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+            }
+            assert!(!h.overlay.is_dragging());
+
+            // 끄는 도중 단축키로 클릭 투과를 켜면 버튼을 놓을 때까지만 끌기가 이어진다
+            unsafe {
+                SendMessageW(grabbed, WM_LBUTTONDOWN, WPARAM(1), LPARAM(0));
+                h.render(|cfg| cfg.click_through = true);
+                assert_eq!(GetCapture(), grabbed);
+                SendMessageW(grabbed, WM_LBUTTONUP, WPARAM(0), LPARAM(0));
+                assert!(GetCapture().is_invalid());
+            }
+            assert!(!h.overlay.is_dragging());
+        });
+    }
+
+    #[test]
+    fn auto_row_catches_keys_and_stat_boxes_only() {
+        on_hidden_desktop(|h| {
+            h.render(|cfg| {
+                cfg.layout_mode = LayoutMode::AutoRow;
+                cfg.key_spacing = 10.0;
+                cfg.show_summary_box = true;
+            });
+            let cfg = h.state.config.read().clone();
+            let y = PAD + 10.0 + cfg.keys[0].height * 0.5;
+            let mut x = PAD + 10.0;
+            for k in &cfg.keys {
+                h.assert_passes("gap before key", x - 5.0, y);
+                h.assert_catches("key", x + k.width * 0.5, y);
+                x += k.width + 10.0;
+            }
+            h.assert_passes("gap before summary box", x - 5.0, y);
+            h.assert_catches("summary box", x + cfg.total_box.width * 0.5, y);
+        });
     }
 }

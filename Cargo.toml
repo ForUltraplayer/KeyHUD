@@ -37,6 +37,10 @@ features = [
     "Win32_Media",
 ]
 
+[dev-dependencies.windows]
+version = "0.58"
+features = ["Win32_System_StationsAndDesktops"]
+
 [build-dependencies]
 winresource = "0.1"
 
