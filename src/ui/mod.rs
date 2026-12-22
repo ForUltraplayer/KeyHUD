@@ -10,12 +10,17 @@ use crate::ui::canvas::CanvasEditor;
 use crate::ui::general_tab::{set_hotkey_slot, GeneralTabState};
 use eframe::egui;
 use egui::{Color32, FontData, FontDefinitions, FontFamily, RichText};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{GetCurrentProcessId, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    DestroyIcon, DispatchMessageW, EnumWindows, GetWindowPlacement, GetWindowTextW,
+    GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, SendMessageW,
+    SetWindowPlacement, TranslateMessage, HICON, ICON_BIG, ICON_SMALL, MSG, MWMO_INPUTAVAILABLE,
+    PM_REMOVE, QS_ALLINPUT, SW_HIDE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_GETICON, WM_SETICON,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +31,7 @@ enum Tab {
     General,
 }
 
+/// 설정 창을 닫았다 다시 열어도 유지되는 UI 상태
 pub struct SettingsApp {
     state: Arc<SharedState>,
     tab: Tab,
@@ -33,18 +39,13 @@ pub struct SettingsApp {
     general: GeneralTabState,
     hwnd_captured: bool,
     raw_input_reregister_frames: u8,
+    /// 직전에 닫은 창의 위치·크기와 egui 위젯 상태(패널 폭, 스크롤 위치)
+    last_placement: Option<WINDOWPLACEMENT>,
+    last_widget_data: egui::util::IdTypeMap,
 }
 
 impl SettingsApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, state: Arc<SharedState>) -> Self {
-        install_korean_fonts(&cc.egui_ctx);
-        configure_modern_visuals(&cc.egui_ctx);
-
-        *state.egui_ctx.lock() = Some(cc.egui_ctx.clone());
-
-        // [C-1] eframe/winit 윈도우 초기화 직후 키보드 Raw Input 타겟을 호스트 창으로 재등록
-        post_reregister_raw_input(&state);
-
+    pub fn new(state: Arc<SharedState>) -> Self {
         let mut canvas = CanvasEditor::default();
         if let Some(first_id) = state.config.read().keys.first().map(|k| k.id) {
             canvas.select_only(first_id);
@@ -57,6 +58,50 @@ impl SettingsApp {
             general: GeneralTabState::default(),
             hwnd_captured: false,
             raw_input_reregister_frames: 2,
+            last_placement: None,
+            last_widget_data: Default::default(),
+        }
+    }
+
+    fn on_window_created(&mut self, ctx: &egui::Context) {
+        install_korean_fonts(ctx);
+        configure_modern_visuals(ctx);
+        ctx.data_mut(|d| *d = std::mem::take(&mut self.last_widget_data));
+
+        *self.state.egui_ctx.lock() = Some(ctx.clone());
+
+        // [C-1] eframe/winit 윈도우 초기화 직후 키보드 Raw Input 타겟을 호스트 창으로 재등록
+        post_reregister_raw_input(&self.state);
+        self.raw_input_reregister_frames = 2;
+        self.hwnd_captured = false;
+    }
+
+    fn on_window_closing(&mut self) {
+        if let Some(ctx) = self.state.egui_ctx.lock().take() {
+            self.last_widget_data = ctx.data(|d| d.clone());
+        }
+        let hwnd = self.state.settings_hwnd.swap(0, Ordering::AcqRel);
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
+            // 첫 프레임을 그린 뒤 eframe이 창을 표시하므로, 최대화가 아니면 위치·크기만 복원
+            if placement.showCmd != SW_SHOWMAXIMIZED.0 as u32 {
+                placement.showCmd = SW_HIDE.0 as u32;
+            }
+            self.last_placement = Some(placement);
+        }
+        // eframe은 창에 지정한 큰·작은 아이콘을 해제하지 않아 창을 다시 열 때마다 쌓이므로 직접 해제한다.
+        // 큰 아이콘이 없으면 작은 아이콘은 winit이 만든 것이고 winit이 해제한다
+        unsafe {
+            if SendMessageW(hwnd, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0)).0 != 0 {
+                for kind in [ICON_BIG, ICON_SMALL] {
+                    let icon = SendMessageW(hwnd, WM_SETICON, WPARAM(kind as usize), LPARAM(0));
+                    let _ = DestroyIcon(HICON(icon.0 as *mut core::ffi::c_void));
+                }
+            }
         }
     }
 
@@ -129,8 +174,54 @@ fn find_own_settings_hwnd() -> isize {
     ctx.found
 }
 
-impl eframe::App for SettingsApp {
+/// eframe은 창이 닫힐 때 앱 객체를 버리므로, 창마다 새로 만들고 상태는 SettingsApp에 둔다
+pub struct SettingsWindow(Rc<RefCell<SettingsApp>>);
+
+impl SettingsWindow {
+    pub fn open(cc: &eframe::CreationContext<'_>, app: Rc<RefCell<SettingsApp>>) -> Self {
+        app.borrow_mut().on_window_created(&cc.egui_ctx);
+        Self(app)
+    }
+}
+
+impl eframe::App for SettingsWindow {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.0.borrow_mut().update(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.0.borrow_mut().on_window_closing();
+    }
+}
+
+/// 설정 창이 닫힌 동안 메인 스레드를 재운다. 창 열기 요청이면 true, 앱 종료 요청이면 false
+/// winit의 스레드 창이 남아 있으므로, 시스템 브로드캐스트와 로그오프를 막지 않게 메시지를 계속 처리한다
+pub fn wait_for_settings_request(state: &SharedState) -> bool {
+    loop {
+        if state.should_exit.load(Ordering::Acquire) {
+            return false;
+        }
+        if state.show_settings_req.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        unsafe {
+            MsgWaitForMultipleObjectsEx(
+                Some(&[state.settings_wake.raw()]),
+                INFINITE,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+impl SettingsApp {
+    fn update(&mut self, ctx: &egui::Context) {
         // [C-1] winit 첫 프레임 이벤트 루프 정착 후 Raw Input 확실하게 재등록
         if self.raw_input_reregister_frames > 0 {
             self.raw_input_reregister_frames -= 1;
@@ -144,18 +235,25 @@ impl eframe::App for SettingsApp {
             if hwnd != 0 {
                 self.state.settings_hwnd.store(hwnd, Ordering::Release);
                 self.hwnd_captured = true;
+                // 화면 밖 좌표는 Windows가 보이는 위치로 보정한다
+                if let Some(placement) = self.last_placement {
+                    unsafe {
+                        let _ =
+                            SetWindowPlacement(HWND(hwnd as *mut core::ffi::c_void), &placement);
+                    }
+                }
             }
         }
 
-        // 창 닫기(X) 시 종료 대신 트레이로 숨김 + [L-1] 캡처 모드 자동 해제
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.state.should_exit.load(Ordering::Acquire)
-        {
+        // 창 닫기(X) 시 앱은 트레이에 남기고 창만 닫음 + [L-1] 캡처 모드 자동 해제
+        if ctx.input(|i| i.viewport().close_requested()) {
             self.state.reset_capture();
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.state.save_if_dirty(true);
             return;
+        }
+        // 창이 만들어지는 도중에 들어온 종료 요청은 닫기 명령을 받을 창이 없었으므로 여기서 닫음
+        if self.state.should_exit.load(Ordering::Acquire) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         if self.state.show_settings_req.swap(false, Ordering::AcqRel) {
@@ -360,4 +458,156 @@ fn configure_modern_visuals(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
     visuals.selection.bg_fill = Color32::from_rgb(55, 115, 200);
     ctx.set_visuals(visuals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows::core::w;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIcon, CreateWindowExW, DestroyWindow, SendMessageTimeoutW, SMTO_NORMAL,
+        WINDOW_EX_STYLE, WM_NULL, WS_OVERLAPPED,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn create_hidden_window() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+    }
+
+    /// eframe과 winit처럼 새 아이콘을 만들어 창에 지정한다
+    fn set_new_icon(hwnd: HWND, kind: u32) -> HICON {
+        unsafe {
+            let icon = CreateIcon(None, 32, 32, 1, 32, [0; 128].as_ptr(), [0; 4096].as_ptr());
+            let icon = icon.unwrap();
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(kind as usize),
+                LPARAM(icon.0 as isize),
+            );
+            icon
+        }
+    }
+
+    /// 별도 스레드에서 대기를 시작하고, 그 스레드의 표시하지 않는 창 핸들과 대기 결과 수신기를 돌려준다
+    fn start_waiting(state: &Arc<SharedState>) -> (HWND, mpsc::Receiver<bool>) {
+        let (hwnd_tx, hwnd_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let state = state.clone();
+        std::thread::spawn(move || {
+            hwnd_tx.send(create_hidden_window().0 as isize).unwrap();
+            let _ = result_tx.send(wait_for_settings_request(&state));
+        });
+        let hwnd = hwnd_rx.recv_timeout(TIMEOUT).unwrap();
+        (HWND(hwnd as *mut core::ffi::c_void), result_rx)
+    }
+
+    #[test]
+    fn exit_request_ends_wait_while_settings_window_is_closed() {
+        let state = SharedState::new(AppConfig::default());
+        let (_, result) = start_waiting(&state);
+        assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
+        state.request_exit();
+        assert_eq!(result.recv_timeout(TIMEOUT), Ok(false));
+    }
+
+    #[test]
+    fn show_request_reopens_window_once() {
+        let state = SharedState::new(AppConfig::default());
+        let (_, result) = start_waiting(&state);
+        state.request_show_settings();
+        assert_eq!(result.recv_timeout(TIMEOUT), Ok(true));
+
+        // 처리한 요청이 남아 창이 다시 열리면 안 된다
+        let (_, result) = start_waiting(&state);
+        assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
+        state.request_exit();
+        assert_eq!(result.recv_timeout(TIMEOUT), Ok(false));
+    }
+
+    #[test]
+    fn exit_request_wins_over_pending_show_request() {
+        let state = SharedState::new(AppConfig::default());
+        state.request_show_settings();
+        state.request_exit();
+        assert!(!wait_for_settings_request(&state));
+    }
+
+    #[test]
+    fn waiting_thread_still_answers_window_messages() {
+        let state = SharedState::new(AppConfig::default());
+        let (hwnd, result) = start_waiting(&state);
+        let answered = unsafe {
+            SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 3000, None)
+        };
+        assert_ne!(answered.0, 0);
+        state.request_exit();
+        assert_eq!(result.recv_timeout(TIMEOUT), Ok(false));
+    }
+
+    #[test]
+    fn closing_window_releases_icons_set_by_eframe() {
+        const REOPENS: u32 = 100;
+        let state = SharedState::new(AppConfig::default());
+        let mut app = SettingsApp::new(state.clone());
+        let count = |kind| unsafe { GetGuiResources(GetCurrentProcess(), kind) };
+        let (gdi, user) = (count(GR_GDIOBJECTS), count(GR_USEROBJECTS));
+        for _ in 0..REOPENS {
+            let hwnd = create_hidden_window();
+            set_new_icon(hwnd, ICON_BIG);
+            set_new_icon(hwnd, ICON_SMALL);
+            state
+                .settings_hwnd
+                .store(hwnd.0 as isize, Ordering::Release);
+            app.on_window_closing();
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+        }
+        let gdi = count(GR_GDIOBJECTS).saturating_sub(gdi);
+        let user = count(GR_USEROBJECTS).saturating_sub(user);
+        // 함께 실행되는 다른 테스트의 창과 GDI 객체만큼 여유를 둔다
+        assert!(
+            gdi < REOPENS / 2 && user < REOPENS / 2,
+            "{REOPENS} reopens leaked {gdi} GDI and {user} USER objects"
+        );
+    }
+
+    #[test]
+    fn closing_window_keeps_icon_owned_by_winit() {
+        let state = SharedState::new(AppConfig::default());
+        let mut app = SettingsApp::new(state.clone());
+        // 창이 활성화되기 전에는 winit이 지정한 작은 아이콘만 있고, 해제도 winit이 한다
+        let hwnd = create_hidden_window();
+        let icon = set_new_icon(hwnd, ICON_SMALL);
+        state
+            .settings_hwnd
+            .store(hwnd.0 as isize, Ordering::Release);
+        app.on_window_closing();
+        unsafe {
+            DestroyIcon(icon).unwrap();
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
 }

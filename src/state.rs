@@ -118,6 +118,8 @@ pub struct SharedState {
 
     pub recording: Mutex<RecordingState>,
     pub overlay_wake: WakeEvent,
+    /// 설정 창이 닫힌 동안 대기 중인 메인 스레드를 깨움 (창 열기·종료 요청)
+    pub settings_wake: WakeEvent,
     pub hook_thread_hwnd: AtomicIsize,
 
     pub egui_ctx: Mutex<Option<egui::Context>>,
@@ -159,6 +161,7 @@ impl SharedState {
             captured_events: Mutex::new(VecDeque::new()),
             recording: Mutex::new(RecordingState::default()),
             overlay_wake: WakeEvent::new(),
+            settings_wake: WakeEvent::new(),
             hook_thread_hwnd: AtomicIsize::new(0),
             egui_ctx: Mutex::new(None),
             settings_hwnd: AtomicIsize::new(0),
@@ -239,6 +242,7 @@ impl SharedState {
 
     pub fn request_show_settings(&self) {
         self.show_settings_req.store(true, Ordering::Release);
+        self.settings_wake.signal();
         let hwnd_raw = self.settings_hwnd.load(Ordering::Acquire);
         if hwnd_raw != 0 {
             let hwnd = windows::Win32::Foundation::HWND(hwnd_raw as *mut core::ffi::c_void);
@@ -259,6 +263,7 @@ impl SharedState {
         self.should_exit.store(true, Ordering::Release);
         self.running.store(false, Ordering::Release);
         self.overlay_wake.signal();
+        self.settings_wake.signal();
         if let Some(ctx) = self.egui_ctx.lock().as_ref() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
