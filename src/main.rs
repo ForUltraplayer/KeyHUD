@@ -10,7 +10,9 @@ use crate::config::storage;
 use crate::input::hook::spawn_hook_and_tray_thread;
 use crate::overlay::spawn_overlay_thread;
 use crate::state::SharedState;
-use crate::ui::SettingsApp;
+use crate::ui::{wait_for_settings_request, SettingsApp, SettingsWindow};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::HiDpi::{
@@ -39,21 +41,29 @@ fn main() {
         width: 64,
         height: 64,
     };
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("KeyHUD 설정")
-            .with_icon(app_icon)
-            .with_inner_size([1020.0, 680.0])
-            .with_min_inner_size([780.0, 520.0]),
-        ..Default::default()
-    };
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("KeyHUD 설정")
+        .with_icon(app_icon)
+        .with_inner_size([1020.0, 680.0])
+        .with_min_inner_size([780.0, 520.0]);
 
-    let app_state = state.clone();
-    let _ = eframe::run_native(
-        "KeyHUD 설정",
-        native_options,
-        Box::new(move |cc| Ok(Box::new(SettingsApp::new(cc, app_state)))),
-    );
+    // 숨긴 창은 WM_PAINT를 받지 못해 eframe이 종료 명령을 처리하지 못하고 이벤트 루프가 쉬지 않고 돈다.
+    // 그래서 트레이로 내릴 때 창을 숨기지 않고 닫은 뒤, 열기 요청이 오면 run_native를 다시 실행한다
+    let app = Rc::new(RefCell::new(SettingsApp::new(state.clone())));
+    loop {
+        let app = app.clone();
+        let _ = eframe::run_native(
+            "KeyHUD 설정",
+            eframe::NativeOptions {
+                viewport: viewport.clone(),
+                ..Default::default()
+            },
+            Box::new(move |cc| Ok(Box::new(SettingsWindow::open(cc, app)))),
+        );
+        if !wait_for_settings_request(&state) {
+            break;
+        }
+    }
 
     // [M-2] 종료 시 모든 백그라운드 스레드 안전하게 종료 및 조인
     state.running.store(false, Ordering::Release);
